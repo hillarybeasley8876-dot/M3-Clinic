@@ -4,7 +4,8 @@
    能力: 多轮对话 / 智能导诊 / 暗色模式 / 科室搜索 / 红旗高亮
    ============================================ */
 
-const API = "";  // 同源
+// API base: 优先读 window.M3_API_BASE(部署时注入),否则同源
+const API = (typeof window !== "undefined" && window.M3_API_BASE) || "";
 const STORAGE_KEY = "m3-history-v1";
 const THEME_KEY = "m3-theme";
 
@@ -241,6 +242,7 @@ function translateAiMessage(msg, originalText) {
 
   const targetLang = i18n.getLang() === "zh-CN" ? "en-US" : "zh-CN";
   const langLabel = targetLang === "zh-CN" ? "中文" : "English";
+  const langName = targetLang === "zh-CN" ? "简体中文" : "English";
 
   // 加 loading 占位
   const block = document.createElement("div");
@@ -248,23 +250,20 @@ function translateAiMessage(msg, originalText) {
   block.innerHTML = `<div class="translated-label">🌐 ${langLabel}</div><div class="translated-content"><span class="thinking-dots"><span></span><span></span><span></span></span></div>`;
   bubble.parentElement.insertBefore(block, msg.querySelector(".message-actions"));
 
-  fetch("/api/translate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: originalText, target_lang: targetLang }),
-  })
-    .then(r => r.ok ? r.json() : Promise.reject(r))
-    .then(data => {
+  // 纯前端模式: 直接调 AI 翻译
+  M3AI.chat([
+    { role: "system", content: window.M3_TRANSLATE_PROMPT_TPL(langName) },
+    { role: "user", content: originalText },
+  ])
+    .then(translated => {
       const content = block.querySelector(".translated-content");
-      content.innerHTML = renderMd(data.translated);
+      content.innerHTML = renderMd(translated);
       highlightRedFlags(content);
       if (window.hljs) content.querySelectorAll("pre code").forEach(b => { try { hljs.highlightElement(b); } catch (e) {} });
     })
-    .catch(async e => {
-      let msgText = "翻译失败";
-      try { const j = await e.json(); msgText = j.detail || msgText; } catch {}
+    .catch(e => {
       block.querySelector(".translated-content").innerHTML =
-        `<div style="color:var(--emergency)">❌ ${escapeHtml(msgText)}</div>`;
+        `<div style="color:var(--emergency)">❌ ${escapeHtml(e.message || "翻译失败")}</div>`;
     });
 }
 
@@ -338,21 +337,18 @@ async function init() {
   initGlobalPasteAndDrop();
   initLangSwitcher();
 
-  // 健康检查
+  // 健康检查(纯前端模式直接从 config 读)
   try {
-    const r = await fetch("/api/health");
-    const data = await r.json();
+    const data = M3AI.health();
     state.aiInfo = data.ai;
     updateStatus(data.ai);
   } catch {
     updateStatusError();
   }
 
-  // 加载科室
+  // 加载科室(纯前端模式从 config 读)
   try {
-    const r = await fetch("/api/departments");
-    const data = await r.json();
-    state.departments = data.departments;
+    state.departments = window.M3_DEPARTMENTS || [];
   } catch (e) {
     console.error("加载科室失败", e);
   }
@@ -688,14 +684,7 @@ async function runTriage() {
   resultEl.innerHTML = `<div class="triage-result"><div class="thinking-dots"><span></span><span></span><span></span></div> ${t("home.triage.analyzing")}</div>`;
 
   try {
-    const fd = new FormData();
-    fd.append("user_text", text);
-    const resp = await fetch("/api/triage", { method: "POST", body: fd });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-      throw new Error(err.detail || "请求失败");
-    }
-    const data = await resp.json();
+    const data = await M3AI.triage(text);
     renderTriageResult(data);
   } catch (e) {
     resultEl.innerHTML = `<div class="triage-result" style="border-color: var(--emergency)">❌ ${escapeHtml(e.message)}</div>`;
@@ -792,11 +781,7 @@ async function runTriageOnPage(inputId, resultId) {
   resultEl.scrollIntoView({ behavior: "smooth", block: "center" });
 
   try {
-    const fd = new FormData();
-    fd.append("user_text", text);
-    const resp = await fetch("/api/triage", { method: "POST", body: fd });
-    if (!resp.ok) throw new Error((await resp.json()).detail || "请求失败");
-    const data = await resp.json();
+    const data = await M3AI.triage(text);
     // 复用渲染(临时换 resultId)
     const originalId = "triageResult";
     const orig = $("#" + originalId);
@@ -1111,98 +1096,121 @@ async function submitDiagnose() {
   // AI 思考中占位
   const aiPlaceholder = appendAiPlaceholder();
 
-  // 构建请求
-  const formData = new FormData();
-  formData.append("department_id", state.currentDept.id);
-  formData.append("user_text", text);
-  formData.append("age", age);
-  formData.append("gender", gender);
-  formData.append("chronic", chronic);
-  formData.append("drug_allergy", allergy);
-  if (state.sessionId) formData.append("session_id", state.sessionId);
-  for (const f of files) {
-    if (f.type === "image") formData.append("images", f.file, f.name);
-    else formData.append("videos", f.file, f.name);
-  }
-
+  // === 纯前端模式: 自己处理图片/视频,组装多模态 messages ===
   state.isStreaming = true;
   state.abortController = new AbortController();
+  if (!state.sessionId) state.sessionId = _genSessionId();
 
-  // 替换占位为可滚动内容
-  let fullText = "";
-  let aiMsg = { role: "ai", content: "", time: Date.now() };
-
+  // 处理媒体: 图片压缩 + 视频抽帧(本地 canvas)
+  const dataUrls = [];      // 所有要传给 AI 的图片 data URL
+  const filesMeta = [];     // 元信息(给 UI 展示)
+  const videoMetas = [];
   try {
-    const resp = await fetch("/api/diagnose", {
-      method: "POST", body: formData, signal: state.abortController.signal,
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-      throw new Error(err.detail || "请求失败");
-    }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let readyHandled = false;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const obj = JSON.parse(data);
-          if (obj.type === "ready" && !readyHandled) {
-            readyHandled = true;
-            if (obj.session_id) state.sessionId = obj.session_id;
-            // 把音轨转写挂到 user message 上去(可编辑显示)
-            if (obj.audio_transcripts && obj.audio_transcripts.length) {
-              userMsg.audioTranscripts = obj.audio_transcripts;
-              _appendAudioTranscriptsToUserMsg(userMsg, obj.audio_transcripts);
-            }
-            // 用视频元信息更新 AI 占位(显示"已抽 N 帧 / 含音轨 / 截断 Ns")
-            const note = _buildProcessingNote(obj);
-            if (note) updateAiMetaNote(aiPlaceholder, note);
-          } else if (obj.ask) {
-            // 新追问 — 累加到当前 AI bubble
-            const cur = _asksByBubble.get(aiPlaceholder) || [];
-            if (!cur.find(a => a.question === obj.ask.question)) {
-              cur.push(obj.ask);
-              _asksByBubble.set(aiPlaceholder, cur);
-              renderAskChips(aiPlaceholder);
-            }
-          } else if (obj.complete) {
-            // 收尾标记 — 状态在 finalizeAiMessage 里统一处理
-            aiMsg.complete = true;
-          } else if (obj.chunk) {
-            fullText += obj.chunk;
-            if (obj.session_id) state.sessionId = obj.session_id;
-            updateAiStreaming(aiPlaceholder, fullText);
-          } else if (obj.error) {
-            throw new Error(obj.error);
-          } else if (obj.done && obj.session_id) {
-            state.sessionId = obj.session_id;
-            // 兜底:done 事件里带的最终 asks/complete
-            if (obj.asks && obj.asks.length) {
-              _asksByBubble.set(aiPlaceholder, obj.asks);
-            }
-            if (obj.complete) aiMsg.complete = true;
-          }
-        } catch (e) {
-          if (e instanceof SyntaxError) continue;
-          throw e;
-        }
+    for (const f of files) {
+      if (f.type === "image") {
+        const url = await M3ImageClient.compress(f.file);
+        dataUrls.push(url);
+        filesMeta.push({ type: "image", name: f.name, size: f.file.size });
+      } else if (f.type === "video") {
+        updateAiMetaNote(aiPlaceholder, `🎬 ${i18n.getLang() === "en-US" ? "extracting frames..." : "抽帧中..."}`);
+        const r = await M3VideoClient.extract(f.file, p => {
+          updateAiMetaNote(aiPlaceholder, `🎬 ${i18n.getLang() === "en-US" ? "frames" : "抽帧"} ${p.current}/${p.total}`);
+        });
+        dataUrls.push(...r.frames);
+        videoMetas.push(r.meta);
+        filesMeta.push({
+          type: "video", name: f.name,
+          frames: r.meta.frames_count,
+          duration: r.meta.duration,
+          effective_duration: r.meta.effective_duration,
+          truncated: r.meta.truncated,
+          width: r.meta.width,
+          height: r.meta.height,
+          has_audio: r.meta.has_audio,
+        });
       }
     }
-    // 完成
+  } catch (e) {
+    aiPlaceholder.innerHTML = `<div style="color:var(--emergency)">❌ ${escapeHtml(i18n.getLang() === "en-US" ? "Media processing failed: " : "媒体处理失败: ")}${escapeHtml(e.message)}</div>`;
+    toast(e.message, { type: "error" });
+    state.isStreaming = false;
+    state.abortController = null;
+    return;
+  }
+
+  // 处理摘要 meta note
+  const note = _buildProcessingNoteClient(filesMeta, videoMetas, []);
+  if (note) updateAiMetaNote(aiPlaceholder, note);
+
+  // 拼 user message
+  const contextLines = [];
+  if (age) contextLines.push(`年龄: ${age}`);
+  if (gender) contextLines.push(`性别: ${gender}`);
+  if (chronic) contextLines.push(`已知慢病/特殊情况: ${chronic}`);
+  if (allergy) contextLines.push(`药物过敏: ${allergy}`);
+  const contextText = contextLines.length ? contextLines.join("\n") : (i18n.getLang() === "en-US" ? "(none provided)" : "未提供额外信息");
+
+  const finalText = `【用户基本信息】
+${contextText}
+
+【主诉/症状描述】
+${text.trim() || "(未提供文字描述,请主要依据图片/视频分析)"}
+
+【媒体】
+图片: ${filesMeta.filter(f => f.type === "image").length} 张
+视频: ${filesMeta.filter(f => f.type === "video").length} 段
+
+请开始分析。`;
+
+  // 多模态 content
+  let userContent;
+  if (dataUrls.length) {
+    userContent = dataUrls.map(u => ({ type: "image_url", image_url: { url: u } }));
+    userContent.push({ type: "text", text: finalText });
+  } else {
+    userContent = finalText;
+  }
+
+  // System prompt + 科室
+  const deptPrompt = `【当前科室】${state.currentDept.name}\n【科室专长】${state.currentDept.description}\n\n你将以 ${state.currentDept.name} 专科方向的专业视角分析。`;
+  const systemMessages = state.sessionMessages || [
+    { role: "system", content: window.M3_SYSTEM_PROMPT + "\n\n" + deptPrompt },
+  ];
+  const messagesToSend = [...systemMessages, { role: "user", content: userContent }];
+
+  let fullText = "";
+  let aiMsg = { role: "ai", content: "", time: Date.now() };
+  let lastAskCount = 0;
+
+  try {
+    fullText = await M3AI.streamChat(messagesToSend, (delta) => {
+      // 去 <think>
+      const stripped = delta.replace(/<think>[\s\S]*?<\/think>/g, "");
+      if (!stripped) return;
+      fullText += "";  // (fullText 已在 streamChat 累计,这里不重复)
+      updateAiStreaming(aiPlaceholder, fullText + delta.slice(0, 0));
+      updateAiStreaming(aiPlaceholder, _fullSoFar());
+      // 实时 [ASK] 检测
+      const asks = parseAsksClient(_fullSoFar());
+      if (asks.length > lastAskCount) {
+        _asksByBubble.set(aiPlaceholder, asks);
+        renderAskChips(aiPlaceholder);
+        lastAskCount = asks.length;
+      }
+    }, state.abortController.signal);
+
+    function _fullSoFar() { return fullText; }
+
     finalizeAiMessage(aiPlaceholder, fullText);
     aiMsg.content = fullText;
-    aiMsg.complete = aiMsg.complete || isCompleteClient(fullText);
+    aiMsg.complete = isCompleteClient(fullText);
     state.messageStream.push(userMsg, aiMsg);
+    // 维护对话历史(给下一轮 followup 用)
+    state.sessionMessages = [
+      ...systemMessages,
+      { role: "user", content: userContent },
+      { role: "assistant", content: fullText },
+    ];
     saveCurrentSession();
   } catch (e) {
     if (e.name === "AbortError") {
@@ -1220,6 +1228,24 @@ async function submitDiagnose() {
   showFollowupBar();
   // 清空表单文件
   state._currentFiles = [];
+}
+
+function _genSessionId() {
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-6);
+}
+
+function _buildProcessingNoteClient(filesMeta, videoMetas, transcripts) {
+  const parts = [];
+  const imgCount = filesMeta.filter(f => f.type === "image").length;
+  const vidCount = filesMeta.filter(f => f.type === "video").length;
+  if (imgCount) parts.push(`📷 ${imgCount} ${i18n.getLang() === "en-US" ? "image(s)" : "张"}`);
+  if (vidCount) {
+    const v = videoMetas[0] || {};
+    let s = `🎬 ${vidCount} ${i18n.getLang() === "en-US" ? "video(s)" : "段"} / ${v.frames_count || 0} ${i18n.getLang() === "en-US" ? "frames" : "帧"}`;
+    if (v.truncated) s += ` / ${i18n.getLang() === "en-US" ? "truncated" : "已截断"} ${v.duration}s→${v.effective_duration}s`;
+    parts.push(s);
+  }
+  return parts.length ? parts.join(" · ") : "";
 }
 
 function appendUserMessage(msg) {
@@ -1395,73 +1421,58 @@ function finalizeAiMessage(bubbleEl, text) {
 }
 
 function resubmitWithText(text) {
-  // 模拟"重新生成":用最后一条 user 文本重新走 /api/diagnose/followup
-  // 这里简化:用 session_id 重新发起(没有 session 就建)
-  if (!state.sessionId) return toast("需要先发起一次问诊", { type: "warn" });
+  // 纯前端模式: 用 followup 的方式让 AI 重新回答
+  if (!state.sessionMessages || state.sessionMessages.length < 2) {
+    return toast(i18n.getLang() === "en-US" ? "Need a first consultation" : "需要先发起一次问诊", { type: "warn" });
+  }
+  const prompt = i18n.getLang() === "en-US"
+    ? "Please regenerate the previous answer with different wording or more detail."
+    : "请用不同的措辞或更详细的内容重新回答上一个问题。";
+  _runFollowup(prompt);
+}
 
-  const userMsg = { role: "user", content: text + " (重新生成)", time: Date.now() };
+// 统一的 followup 执行(纯前端模式,直接拼 messages 调 AI 流式)
+async function _runFollowup(userText) {
+  if (state.isStreaming) return;
+  const userMsg = { role: "user", content: userText, time: Date.now() };
   appendUserMessage(userMsg);
   const placeholder = appendAiPlaceholder();
-
   state.isStreaming = true;
   state.abortController = new AbortController();
   let fullText = "";
+  let lastAskCount = 0;
+  const aiMsg = { role: "ai", content: "", time: Date.now() };
 
-  (async () => {
-    try {
-      const resp = await fetch("/api/diagnose/followup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: state.sessionId, user_text: "(重新生成上一次回答)" }),
-        signal: state.abortController.signal,
-      });
-      if (!resp.ok) throw new Error((await resp.json()).detail || "请求失败");
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      const aiMsg = { role: "ai", content: "", time: Date.now() };
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6).trim();
-          if (data === "[DONE]") continue;
-          try {
-            const obj = JSON.parse(data);
-            if (obj.ask) {
-              const cur = _asksByBubble.get(placeholder) || [];
-              if (!cur.find(a => a.question === obj.ask.question)) {
-                cur.push(obj.ask);
-                _asksByBubble.set(placeholder, cur);
-                renderAskChips(placeholder);
-              }
-            } else if (obj.complete) {
-              aiMsg.complete = true;
-            } else if (obj.chunk) {
-              fullText += obj.chunk;
-              updateAiStreaming(placeholder, fullText);
-            } else if (obj.done) {
-              if (obj.asks && obj.asks.length) _asksByBubble.set(placeholder, obj.asks);
-              if (obj.complete) aiMsg.complete = true;
-            }
-          } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
-        }
+  const messages = [...(state.sessionMessages || []), { role: "user", content: userText }];
+
+  try {
+    fullText = await M3AI.streamChat(messages, () => {
+      updateAiStreaming(placeholder, fullText);
+      const asks = parseAsksClient(fullText);
+      if (asks.length > lastAskCount) {
+        _asksByBubble.set(placeholder, asks);
+        renderAskChips(placeholder);
+        lastAskCount = asks.length;
       }
-      finalizeAiMessage(placeholder, fullText);
-      aiMsg.content = fullText;
-      aiMsg.complete = aiMsg.complete || isCompleteClient(fullText);
-      state.messageStream.push(userMsg, aiMsg);
-    } catch (e) {
+    }, state.abortController.signal);
+
+    finalizeAiMessage(placeholder, fullText);
+    aiMsg.content = fullText;
+    aiMsg.complete = isCompleteClient(fullText);
+    state.messageStream.push(userMsg, aiMsg);
+    state.sessionMessages = [...messages, { role: "assistant", content: fullText }];
+    saveCurrentSession();
+  } catch (e) {
+    if (e.name === "AbortError") {
+      finalizeAiMessage(placeholder, fullText + "\n\n" + t("diag.aborted"));
+    } else {
       placeholder.innerHTML = `<div style="color:var(--emergency)">❌ ${escapeHtml(e.message)}</div>`;
-    } finally {
-      state.isStreaming = false;
-      state.abortController = null;
+      toast(e.message, { type: "error" });
     }
-  })();
+  } finally {
+    state.isStreaming = false;
+    state.abortController = null;
+  }
 }
 
 // ============================================
@@ -1495,82 +1506,13 @@ async function submitFollowup() {
   if (state.isStreaming) return;
   const text = ($("#followupInput").value || "").trim();
   if (!text) return;
-  if (!state.sessionId) {
+  if (!state.sessionMessages || state.sessionMessages.length < 2) {
     toast(i18n.getLang() === "en-US" ? "Session expired, please start a new consultation" : "会话已过期,请重新发起问诊", { type: "warn" });
     return;
   }
-
-  const userMsg = { role: "user", content: text, time: Date.now() };
-  appendUserMessage(userMsg);
-  const placeholder = appendAiPlaceholder();
-
   $("#followupInput").value = "";
   autoResize($("#followupInput"));
-  state.isStreaming = true;
-  state.abortController = new AbortController();
-  let fullText = "";
-
-  try {
-    const resp = await fetch("/api/diagnose/followup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: state.sessionId, user_text: text }),
-      signal: state.abortController.signal,
-    });
-    if (!resp.ok) throw new Error((await resp.json()).detail || "请求失败");
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    const aiMsg = { role: "ai", content: "", time: Date.now() };
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const obj = JSON.parse(data);
-          if (obj.ask) {
-            const cur = _asksByBubble.get(placeholder) || [];
-            if (!cur.find(a => a.question === obj.ask.question)) {
-              cur.push(obj.ask);
-              _asksByBubble.set(placeholder, cur);
-              renderAskChips(placeholder);
-            }
-          } else if (obj.complete) {
-            aiMsg.complete = true;
-          } else if (obj.chunk) {
-            fullText += obj.chunk;
-            updateAiStreaming(placeholder, fullText);
-          } else if (obj.error) {
-            throw new Error(obj.error);
-          } else if (obj.done) {
-            if (obj.asks && obj.asks.length) _asksByBubble.set(placeholder, obj.asks);
-            if (obj.complete) aiMsg.complete = true;
-          }
-        } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
-      }
-    }
-    finalizeAiMessage(placeholder, fullText);
-    aiMsg.content = fullText;
-    aiMsg.complete = aiMsg.complete || isCompleteClient(fullText);
-    state.messageStream.push(userMsg, aiMsg);
-    saveCurrentSession();
-  } catch (e) {
-    if (e.name === "AbortError") {
-      finalizeAiMessage(placeholder, fullText + "\n\n— 已中断 —");
-    } else {
-      placeholder.innerHTML = `<div style="color:var(--emergency)">❌ ${escapeHtml(e.message)}</div>`;
-      toast(e.message, { type: "error" });
-    }
-  } finally {
-    state.isStreaming = false;
-    state.abortController = null;
-  }
+  await _runFollowup(text);
 }
 
 function saveCurrentSession() {
@@ -1781,43 +1723,24 @@ async function submitMedication() {
   let fullText = "";
 
   try {
-    const resp = await fetch("/api/medication", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        drug_name: drug,
-        symptoms: $("#medSymptoms").value.trim(),
-        user_context: {
-          age: $("#medAge").value.trim(),
-          special: $("#medSpecial").value.trim(),
-        },
-      }),
-      signal: state.abortController.signal,
-    });
-    if (!resp.ok) throw new Error((await resp.json()).detail || "请求失败");
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const obj = JSON.parse(data);
-          if (obj.chunk) {
-            fullText += obj.chunk;
-            bubble.innerHTML = renderMd(fullText) + '<span class="typing-cursor"></span>';
-            bubble.parentElement.parentElement.parentElement.scrollTop = 99999;
-          } else if (obj.error) throw new Error(obj.error);
-        } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
-      }
-    }
+    // 纯前端模式: 直接调 AI
+    const userText = `【药物名】${drug}\n` +
+      ($("#medSymptoms").value.trim() ? `【患者症状】${$("#medSymptoms").value.trim()}\n` : "") +
+      ($("#medAge").value.trim() || $("#medSpecial").value.trim()
+        ? `【患者情况】年龄=${$("#medAge").value.trim() || "未填"} 特殊=${$("#medSpecial").value.trim() || "无"}\n`
+        : "") +
+      "\n请给出该药物的科普分析。";
+
+    const messages = [
+      { role: "system", content: window.M3_SYSTEM_PROMPT + "\n\n" + window.M3_MEDICATION_PROMPT },
+      { role: "user", content: userText },
+    ];
+
+    fullText = await M3AI.streamChat(messages, () => {
+      bubble.innerHTML = renderMd(fullText) + '<span class="typing-cursor"></span>';
+      bubble.parentElement.parentElement.parentElement.scrollTop = 99999;
+    }, state.abortController.signal);
+
     bubble.innerHTML = renderMd(fullText);
     highlightRedFlags(bubble);
     if (window.hljs) bubble.querySelectorAll("pre code").forEach(b => { try { hljs.highlightElement(b); } catch (e) {} });
