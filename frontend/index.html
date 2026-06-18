@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="theme-color" content="#5DC9A8" />
+  <title>M3 专家门诊 · AI 辅助诊断</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github.min.css" id="hljs-light" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github-dark.min.css" id="hljs-dark" disabled />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%235DC9A8'/%3E%3Cpath d='M30 50h15v-15h10v15h15v10h-15v15h-10v-15h-15z' fill='white'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <!-- 顶部导航 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#/" class="brand">
+        <span class="brand-mark">⊕</span>
+        <div class="brand-text">
+          <div class="brand-name" data-i18n="common.brand">M3 专家门诊</div>
+          <div class="brand-sub" data-i18n="common.brand_sub">AI 辅助诊断 · 多模态 · 智能导诊</div>
+        </div>
+      </a>
+      <nav class="nav">
+        <a href="#/" data-nav="home" data-i18n="common.nav.home">首页</a>
+        <a href="#/triage" data-nav="triage" data-i18n="common.nav.triage">🩺 智能导诊</a>
+        <a href="#/medication" data-nav="medication" data-i18n="common.nav.medication">💊 药物查询</a>
+        <a href="#/history" data-nav="history" data-i18n="common.nav.history">📋 历史</a>
+        <a href="#/about" data-nav="about" data-i18n="common.nav.about">关于</a>
+      </nav>
+      <div class="lang-switcher" id="langSwitcher">
+        <button class="lang-btn active" data-lang="zh-CN" data-i18n="common.lang.zh">中文</button>
+        <button class="lang-btn" data-lang="en-US" data-i18n="common.lang.en">EN</button>
+      </div>
+      <button class="theme-toggle" id="themeToggle" data-i18n-title="common.theme.toggle" title="切换暗色模式" aria-label="切换暗色模式">
+        <span class="icon-sun">☀</span>
+        <span class="icon-moon">🌙</span>
+      </button>
+      <div class="status-pill" id="aiStatus">
+        <span class="dot"></span><span class="text" data-i18n="common.status.checking">检测中…</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- 急救常驻按钮 -->
+  <a href="tel:120" class="emergency-fab" id="emergencyFab" title="紧急情况立即拨打 120">
+    <span class="emergency-fab-icon">🚨</span>
+    <span class="emergency-fab-text">120</span>
+  </a>
+
+  <!-- 主容器 -->
+  <main id="app">
+    <div class="loading-page">
+      <div class="spinner"></div>
+    </div>
+  </main>
+
+  <!-- Toast 通知 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <!-- 页脚免责声明 -->
+  <footer class="footer">
+    <div class="footer-inner">
+      <p data-i18n-html="footer.disclaimer">
+        <strong>免责声明</strong> · M3 专家门诊是 AI 辅助工具,所有回答仅供健康科普参考,
+        <strong>不构成医疗诊断或处方</strong>。身体不适请前往医院就诊,
+        <strong class="emergency">急症请拨 120</strong>。
+      </p>
+      <p class="footer-meta" data-i18n="footer.meta">© M3 Interactive Studio · 本服务不存储任何用户医疗数据</p>
+    </div>
+  </footer>
+
+  <!-- i18n (must load BEFORE app.js so DOM translations apply first) -->
+  <script src="i18n.js"></script>
+
+  <!-- markdown 渲染 (CDN 优先,失败兜底) -->
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js" defer onerror="window.__M3_MARKED_FALLBACK__=true"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/highlight.min.js" defer onerror="window.__M3_HLJS_FALLBACK__=true"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+# =========================================
+# M3-Clinic gitignore
+# =========================================
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.env.local
+*.pyc
+
+# 测试临时文件
+_test_*.py
+_e2e_*.md
+test_*.mp4
+test_*.jpg
+_exif_*.jpg
+server.out
+server.err
+start_server*.bat
+
+# 上传 / 缓存
+uploads/*
+!uploads/.gitkeep
+data/
+*.sqlite
+*.db
+
+# Node / Vercel
+node_modules/
+.vercel/
+.next/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 临时
+tmp/
+*.log
